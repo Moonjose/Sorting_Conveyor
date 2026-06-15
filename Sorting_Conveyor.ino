@@ -14,13 +14,16 @@ const int S3          = 11;
 const int COLOR_OUT   = 2;
 const int SERVO_PIN   = 6;
 
-const int MOTOR_SPEED       = 60;
-const int ANGLE_RED         = 45;
-const int ANGLE_GREEN       = 90;
-const int ANGLE_BLUE        = 135;
-const int ANGLE_NEUTRAL     = 0;
+const int MOTOR_SPEED       = 240;
+
+// Posições da cruz
+const int ANGLE_RED         = 90;
+const int ANGLE_GREEN       = 0;
+const int ANGLE_BLUE        = 180;
+
 const int READ_SAMPLES      = 5;
-const int DIVERT_TIME_MS    = 800;
+const int SERVO_SETTLE_MS   = 500;   // tempo da cruz girar até a posição
+const int DROP_TIME_MS      = 2500;  // tempo do item cair no copo
 const unsigned long IR_DEBOUNCE_MS = 500;
 
 const int EEPROM_ADDR = 0;
@@ -33,7 +36,7 @@ struct SavedCounters {
   uint16_t checksum;
 };
 
-enum State { WAIT, DETECT, IDENTIFY, DIRECT, UPDATE };
+enum State { WAIT, DETECT, IDENTIFY, POSITION, DROP, UPDATE };
 State currentState = WAIT;
 
 enum Color { RED, GREEN, BLUE, UNKNOWN };
@@ -53,13 +56,14 @@ unsigned long stateEntryTime = 0;
 unsigned long lastIRTime     = 0;
 
 bool stateInit = false;
+int currentAngle = ANGLE_GREEN;
 
 void motorOn();
 void motorOff();
 long readColorFreq(int s2val, int s3val);
 void readColor();
 Color decodeColor();
-void moveServo(Color c);
+int  moveServo(Color c);
 void updateLCD();
 void changeState(State next);
 void saveToEEPROM();
@@ -115,8 +119,12 @@ void setup() {
   digitalWrite(S0, HIGH);
   digitalWrite(S1, LOW);
 
+  // Posiciona a cruz na posição inicial e depois desliga o sinal
   servo.attach(SERVO_PIN);
-  servo.write(ANGLE_NEUTRAL);
+  servo.write(ANGLE_GREEN);
+  currentAngle = ANGLE_GREEN;
+  delay(600);          // espera estabilizar
+  servo.detach();      // desliga o sinal pra não tremer parado
 
   lcd.init();
   lcd.backlight();
@@ -151,22 +159,40 @@ void loop() {
     case IDENTIFY:
       readColor();
       detectedColor = decodeColor();
-      Serial.print("R:"); Serial.print(freqRed);
-      Serial.print(" G:"); Serial.print(freqGreen);
-      Serial.print(" B:"); Serial.println(freqBlue);
-      changeState(DIRECT);
+      changeState(POSITION);
       break;
 
-    case DIRECT:
+    case POSITION:
       if (!stateInit) {
-        moveServo(detectedColor);
-        delay(80);
+        int angle = moveServo(detectedColor);
+
+        const char* nome = "UNKNOWN";
+        if (detectedColor == RED)   nome = "RED";
+        if (detectedColor == GREEN) nome = "GREEN";
+        if (detectedColor == BLUE)  nome = "BLUE";
+
+        Serial.print("Cor: ");      Serial.print(nome);
+        Serial.print(" | R:");      Serial.print(freqRed);
+        Serial.print(" G:");        Serial.print(freqGreen);
+        Serial.print(" B:");        Serial.print(freqBlue);
+        Serial.print(" | Cruz: ");  Serial.print(angle);
+        Serial.println(" graus");
+
+        stateInit = true;
+      }
+      // Espera a cruz girar, depois desliga o sinal do servo
+      if (millis() - stateEntryTime >= SERVO_SETTLE_MS) {
+        servo.detach();   // <-- para o tremilique
+        changeState(DROP);
+      }
+      break;
+
+    case DROP:
+      if (!stateInit) {
         motorOn();
         stateInit = true;
       }
-      if (millis() - stateEntryTime >= DIVERT_TIME_MS) {
-        servo.write(ANGLE_NEUTRAL);
-        delay(300);
+      if (millis() - stateEntryTime >= DROP_TIME_MS) {
         changeState(UPDATE);
       }
       break;
@@ -180,7 +206,6 @@ void loop() {
       }
       saveToEEPROM();
       updateLCD();
-      motorOn();
       changeState(WAIT);
       break;
   }
@@ -218,20 +243,24 @@ void readColor() {
 
 Color decodeColor() {
   if (freqRed == 0 && freqGreen == 0 && freqBlue == 0) return UNKNOWN;
-  const float T = 0.80;
+  const float T = 0.990;
   if (freqRed   < freqGreen * T && freqRed   < freqBlue  * T) return RED;
   if (freqGreen < freqRed   * T && freqGreen < freqBlue  * T) return GREEN;
   if (freqBlue  < freqRed   * T && freqBlue  < freqGreen * T) return BLUE;
   return UNKNOWN;
 }
 
-void moveServo(Color c) {
-  int angle = ANGLE_NEUTRAL;
+// Gira a cruz. Religa o sinal antes do movimento; o detach é feito
+// depois que a cruz estabiliza, lá no estado POSITION.
+int moveServo(Color c) {
+  int angle = ANGLE_GREEN;  // default: verde/unknown
   if (c == RED)   angle = ANGLE_RED;
-  if (c == GREEN) angle = ANGLE_GREEN;
   if (c == BLUE)  angle = ANGLE_BLUE;
+
+  servo.attach(SERVO_PIN);
   servo.write(angle);
-  Serial.print("Servo -> "); Serial.print(angle); Serial.println(" deg");
+  currentAngle = angle;
+  return angle;
 }
 
 void updateLCD() {
@@ -250,10 +279,6 @@ void updateLCD() {
 }
 
 void changeState(State next) {
-  const char* names[] = { "WAIT", "DETECT", "IDENTIFY", "DIRECT", "UPDATE" };
-  Serial.print(names[currentState]);
-  Serial.print(" -> ");
-  Serial.println(names[next]);
   currentState   = next;
   stateEntryTime = millis();
   stateInit      = false;
